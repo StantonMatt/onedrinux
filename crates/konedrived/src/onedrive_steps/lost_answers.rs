@@ -265,11 +265,10 @@ impl LostAnswers {
         Self { graph, tree_lock }
     }
 
-    /// What OneDrive has now where `request` names: one read, with a `Class::Metadata`
-    /// slot of the pool for itself. `Ok(None)` when nothing is there.
+    /// What OneDrive has now where `request` names: one read, in the caller's slot of the
+    /// pool. `Ok(None)` when nothing is there.
     async fn read_requested_item(&self, item: &ItemVersions, request: &SentRequest<'_>) -> Result<Option<DriveItem>, FailedRead> {
         let drive = &self.graph.drive;
-        let _slot = drive.pool().acquire(Class::Metadata).await;
         let read = match request {
             SentRequest::MakeDirectory { parent, name } | SentRequest::SendNewFile { parent, name, .. } => {
                 let name = to_graph_name(name).map_err(|refusal| FailedRead::RefusedForCertain(StepOutcome::Refused(refusal)))?;
@@ -320,14 +319,22 @@ impl LostAnswers {
     /// [`decide_lost_answer_fate`]. `DriveError::NotFound` is no failed read: it is
     /// `found: None`. Any other `DriveError` is a [`FailedRead`], its outcome read through
     /// `WriteError::from` (`graph_refusal::decide_read_refusal`: a lost answer of a read
-    /// is `StepRefusal::Transient`), and certain or not by its status. Each read takes a
-    /// `Class::Metadata` slot of the pool for itself and lets it go with its answer.
+    /// is `StepRefusal::Transient`), and certain or not by its status. Takes a
+    /// `Class::Metadata` slot of the pool for itself: a caller that holds a slot calls
+    /// [`read_request_outcome_in_held_slot`](Self::read_request_outcome_in_held_slot).
     ///
     /// Called for a request that was certainly refused and whose refusal an earlier try
-    /// of the same step may explain — a 409 of `MakeDirectory`, a 412 of `SendMove` and of
-    /// `SendContent`, an upload session found gone —, and
+    /// of the same step may explain — a 409 of `MakeDirectory`, a 412 of `SendMove` —, and
     /// for a request whose answer said nothing certain.
     pub(crate) async fn read_request_outcome(&self, item: &ItemVersions, request: SentRequest<'_>) -> Result<LostAnswerFate, FailedRead> {
+        let _slot = self.graph.drive.pool().acquire(Class::Metadata).await;
+        self.read_request_outcome_in_held_slot(item, request).await
+    }
+
+    /// As [`read_request_outcome`](Self::read_request_outcome), in the slot of the pool the
+    /// caller holds: an upload's, for a 412 of `SendContent`, an upload session found gone
+    /// or completed, and an empty file whose answer was lost.
+    pub(crate) async fn read_request_outcome_in_held_slot(&self, item: &ItemVersions, request: SentRequest<'_>) -> Result<LostAnswerFate, FailedRead> {
         let found = match self.read_requested_item(item, &request).await? {
             Some(found) => Some(self.describe_found_item(item, &request, found).await.map_err(|error| FailedRead::NothingCertain(StepOutcome::Failed(StepFailure::Store { detail: error.to_string() })))?),
             None => None,

@@ -329,8 +329,9 @@ settles the request records (§4.5), a minute after a failure, doubling to an ho
 
 An upload takes an upload slot of the account's transfer pool for its whole length, sized by the
 file: a file of 100 MiB and up also counts against the limit of large streams it shares with the
-downloads. The plan's task starts a few more uploads than there are slots, which wait at the pool
-(`sync_plan_task/step_choice.rs`).
+downloads. Every request of the upload goes in that slot: it never waits for a second one, or
+uploads that hold every slot would wait for ever. The plan's task starts a few more uploads than
+there are slots, which wait at the pool (`sync_plan_task/step_choice.rs`).
 
 ### 4.4 The empty file a session leaves
 

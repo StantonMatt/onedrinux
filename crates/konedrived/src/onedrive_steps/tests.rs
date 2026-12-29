@@ -40,6 +40,8 @@ impl StepsFolder {
         fixture.sending_holds.set_listing_ended();
         let access = fixture.graph_access(&graph);
         let pool = Arc::clone(access.drive.pool());
+        // One slot: a step that waits for a second one while it holds its first never ends.
+        pool.set_limits(1, 1);
         let lost_answers = LostAnswers::new(access.clone(), Arc::clone(&fixture.tree_lock));
         let cancellations = SessionCancellations::new(access.clone(), lost_answers.clone(), Arc::clone(&fixture.running_steps));
         let made_items = MadeItems::new(access.clone());
@@ -65,7 +67,7 @@ impl StepsFolder {
         let running = describe_running_step(&SyncStep::OneDrive(step.clone()));
         let item = running.item;
         assert!(self.fixture.running_steps.begin(running), "no step runs for item {item}");
-        let outcome = self.steps.run(step).await;
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), self.steps.run(step)).await.expect("the step ends: it waits for no second slot of the pool while it holds one");
         self.fixture.running_steps.end(item);
         outcome
     }
