@@ -36,15 +36,16 @@
 //! **An empty file is one request, and is on record** as every request of one answer is
 //! (`konedrive_tree::RequestRecord`, written before `upload_empty` leaves): it goes when
 //! OneDrive refuses for certain, and with the step's commit; an answer that says nothing
-//! certain is read once (`LostAnswers::read_request_outcome`), and when that read says
+//! certain is read once (`LostAnswers::read_request_outcome_in_held_slot`), and when that read says
 //! nothing certain either the step ends `Transient` with the record standing. An upload
 //! through a session writes none: the opening and the session are its record.
 //!
 //! **The pool's slot** is taken here, not by the plan's task, which only counts
 //! (`step_choice::StepLimits`): `DriveClient::pool`, `Class::Upload`, by the content's size
 //! (`Size::of`), before the first request of [`ContentUpload::send_content`] and held to
-//! its end; an empty file's slot is let go with its one request. A read of `LostAnswers`
-//! takes a `Class::Metadata` slot of its own.
+//! its end. Every request of the upload is sent in it, one at a time, the reads of
+//! `LostAnswers` too: an upload that waited for a second slot would wait for ever once
+//! uploads hold them all.
 //!
 //! **Tested without the rest**, against the fixture's fake OneDrive:
 // test: an_empty_file_is_sent_by_one_request_and_opens_no_session
@@ -64,6 +65,7 @@
 // test: a_change_of_the_content_in_onedrive_during_the_session_refuses_its_last_fragment
 // test: a_changed_item_that_holds_the_hash_sent_is_the_upload_that_went_through
 // test: the_upload_slot_is_held_from_the_first_request_to_the_end
+// test: more_new_files_than_the_pool_has_slots_are_all_sent
 // test: an_upload_begins_by_the_size_and_the_session_the_step_memory_still_says
 // test: an_upload_stops_between_fragments_for_a_hold_and_for_a_full_onedrive
 // test: a_new_file_is_sent_in_fragments_through_one_session_and_marked_when_its_commit_is_written
@@ -316,7 +318,7 @@ impl ContentUpload {
             return Err(StepOutcome::Refused(StepRefusal::Transient { detail: "OneDrive answered that a new file changed".to_owned() }));
         }
         let sent_hash = hash_content(file).await?;
-        match self.lost_answers.read_request_outcome(item, SentRequest::SendContent { sent_hash: &sent_hash }).await.map_err(FailedRead::into_outcome)? {
+        match self.lost_answers.read_request_outcome_in_held_slot(item, SentRequest::SendContent { sent_hash: &sent_hash }).await.map_err(FailedRead::into_outcome)? {
             LostAnswerFate::WentThrough(Some(found)) => Ok(Self::describe_found_content(target, found, sent_hash)),
             LostAnswerFate::WentThrough(None) | LostAnswerFate::DidNotGoThrough | LostAnswerFate::ItemChanged | LostAnswerFate::NameHeld { .. } => Err(StepOutcome::Refused(StepRefusal::ItemChanged)),
         }
@@ -343,14 +345,14 @@ impl ContentUpload {
     /// A refusal is read by `graph_refusal::decide_refusal`, and decided HERE, so that
     /// the runner is answered an outcome: a 507 by `OneDriveSpace::refuse_for_space`
     /// (with `file.size()`); a 412 of an existing item by one read of the item
-    /// (`LostAnswers::read_request_outcome` with `SentRequest::SendContent`): the hash
+    /// (`LostAnswers::read_request_outcome_in_held_slot` with `SentRequest::SendContent`): the hash
     /// sent, there already, is this step's own earlier upload and is answered as sent,
     /// anything else is `StepRefusal::ItemChanged`; a 404
     /// is `ItemGone` for an existing item and `DirectoryGone` for a new file; a 409 of
     /// an existing item, which names no place, is `ItemChanged`; a gone
     /// session by [`follow_gone_session`](Self::follow_gone_session); an answer lost to
     /// `upload_empty` by one read of what became of it
-    /// (`LostAnswers::read_request_outcome`), its record standing when that read says
+    /// (`LostAnswers::read_request_outcome_in_held_slot`), its record standing when that read says
     /// nothing certain either; an answer lost to the opening
     /// or to a fragment is `StepRefusal::Transient`, with the opening or the session
     /// kept, which the next try goes on from.
@@ -478,7 +480,6 @@ impl ContentUpload {
             Err(error) => match decide_refusal(&error) {
                 RefusedRequest::AnswerLost { detail } => detail,
                 refused => {
-                    drop(slot);
                     // A 412 may be this step's own earlier request: the record stays until the item was read.
                     if refused == RefusedRequest::Changed {
                         let followed = self.follow_changed_item(item, target, file).await;
@@ -498,10 +499,9 @@ impl ContentUpload {
                 }
             },
         };
-        drop(slot);
         // Nothing certain was answered: what became of the request is read once.
         let transient = || StepOutcome::Refused(StepRefusal::Transient { detail: lost_detail.clone() });
-        let fate = match self.lost_answers.read_request_outcome(item, request).await {
+        let fate = match self.lost_answers.read_request_outcome_in_held_slot(item, request).await {
             Ok(fate) => fate,
             // The record stands: its item stays busy until it is settled.
             Err(FailedRead::NothingCertain(_)) => return Err(transient().into()),
@@ -569,11 +569,8 @@ impl ContentUpload {
         let opening_try = match empty_file_place.clone() {
             Some(place) => {
                 let ContentTarget::NewFile(target_place) = target else { unreachable!() };
-                let date = {
-                    let _slot = self.graph.drive.pool().acquire(Class::Metadata).await;
-                    self.graph.drive.item_with_date(target_place.parent.item_id.as_str()).await
-                        .map_err(|error| StepOutcome::Refused(super::graph_refusal::decide_read_refusal(error)))?.1
-                };
+                let date = self.graph.drive.item_with_date(target_place.parent.item_id.as_str()).await
+                    .map_err(|error| StepOutcome::Refused(decide_read_refusal(error)))?.1;
                 match date {
                     Some(now) => Some(self.write_memory(move |memory| memory.remember_upload_session_opening(id, &place, now)).await?),
                     // An orphan is safer than a holder claimed from an untrusted clock.
@@ -754,7 +751,7 @@ impl ContentUpload {
             ContentTarget::NewFile(place) => SentRequest::SendNewFile { parent: &place.parent, name: &place.name, sent_hash: &sent_hash },
             ContentTarget::ExistingItem { .. } => SentRequest::SendContent { sent_hash: &sent_hash },
         };
-        match self.lost_answers.read_request_outcome(item, request).await.map_err(FailedRead::into_outcome)? {
+        match self.lost_answers.read_request_outcome_in_held_slot(item, request).await.map_err(FailedRead::into_outcome)? {
             LostAnswerFate::WentThrough(Some(found)) => Ok(SentContent { item: found, sent_hash, ended_session: Some(session.address.clone()), new_file_place: find_new_file_place(target).cloned() }),
             _ => Err(StepOutcome::Refused(StepRefusal::Transient { detail: "Upload verification is still pending; local content is kept and no bytes are sent again".into() })),
         }
@@ -764,7 +761,7 @@ impl ContentUpload {
     /// (`forget_ended_upload_session`); when the content sent is there already — the
     /// item for an existing one, the file at the session's own place for a new one,
     /// compared by the hash of the whole file (`LocalContentFile::hash`) —, it is the
-    /// upload that went through (`LostAnswers::read_request_outcome`), answered with no
+    /// upload that went through (`LostAnswers::read_request_outcome_in_held_slot`), answered with no
     /// session to forget; an existing
     /// item that is not as the step was planned from it — its content changed in OneDrive,
     /// which ends its session, or it is gone — is `StepRefusal::ItemChanged`; otherwise
@@ -778,7 +775,7 @@ impl ContentUpload {
             ContentTarget::NewFile(place) => SentRequest::SendNewFile { parent: &place.parent, name: &place.name, sent_hash: &sent_hash },
             ContentTarget::ExistingItem { .. } => SentRequest::SendContent { sent_hash: &sent_hash },
         };
-        match self.lost_answers.read_request_outcome(item, request).await.map_err(FailedRead::into_outcome)? {
+        match self.lost_answers.read_request_outcome_in_held_slot(item, request).await.map_err(FailedRead::into_outcome)? {
             LostAnswerFate::WentThrough(Some(found)) => Ok(Self::describe_found_content(target, found, sent_hash)),
             // OneDrive ends an existing item's session when the item's content changes meanwhile.
             LostAnswerFate::ItemChanged if matches!(target, ContentTarget::ExistingItem { .. }) => {

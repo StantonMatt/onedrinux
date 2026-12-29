@@ -569,6 +569,24 @@ async fn the_upload_slot_is_held_from_the_first_request_to_the_end() {
     assert_eq!(folder.pool.held(Class::Upload), 0);
 }
 
+/// The live deadlock of 2026-12-29: new files held every slot of a throttled pool, each
+/// waiting for a second one to read the directory's date. The pool here has one.
+#[tokio::test]
+async fn more_new_files_than_the_pool_has_slots_are_all_sent() {
+    let fixture = ItemFixture::new();
+    let steps: Vec<_> = (0..6)
+        .map(|at| {
+            let name = format!("{at}.txt");
+            let file = fixture.make_own_file(&name, &bytes(1000 + at));
+            OneDriveStep::SendNewFile { item: fixture.versions_of(file.local_item_id), parent: StepsFolder::root(), name: name.into() }
+        })
+        .collect();
+    let folder = StepsFolder::start(fixture).await;
+    let outcomes = futures_util::future::join_all(steps.into_iter().map(|step| folder.run(step))).await;
+    assert!(outcomes.iter().all(|outcome| matches!(outcome, StepOutcome::Written { .. })), "{outcomes:?}");
+    assert_eq!(folder.cloud_paths().len(), 6);
+}
+
 #[tokio::test]
 async fn a_new_file_made_and_removed_here_before_its_commit_is_removed_in_onedrive() {
     let (folder, step) = folder_with_a_new_file(&bytes(1000)).await;
